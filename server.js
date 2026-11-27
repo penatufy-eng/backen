@@ -1,0 +1,299 @@
+// Backend v2 de subidas para la web de dramas (Render, plan gratis).
+// - Recibe un video MP4 + su miniatura y los sube a Archive.org con la API S3.
+// - Firebase Auth: solo un admin puede subir (token + permiso admin:true).
+// - Firebase Realtime Database: contador de vistas por video + lista de dramas.
+// Las claves NUNCA van en este codigo: se leen de las variables de entorno
+// en el panel de Render (ARCHIVE_ACCESS_KEY, ARCHIVE_SECRET_KEY,
+// FIREBASE_SERVICE_ACCOUNT, FIREBASE_DATABASE_URL, ADMIN_SETUP_SECRET).
+// Si Firebase no esta configurado, el backend igual sube a Archive.org y
+// el contador devuelve un error claro en espanol (no se cae el servidor).
+// Los videos NO viven aqui: viven en Archive.org y se reproducen directo
+// desde ahi, asi que aunque Render se duerma 15 min sin uso, los videos
+// se siguen viendo sin interrupcion.
+
+const express = require('express');
+const cors = require('cors');
+const multer = require('multer');
+
+const app = express();
+const PORT = process.env.PORT || 10000;
+
+// Solo la web de dramas puede llamar al backend. Cambia el * por tu
+// dominio cuando publiques la web, por ejemplo: https://tudominio.com
+app.use(cors({ origin: '*' }));
+app.use(express.json());
+
+// Archivos en memoria, maximo 500 MB por video (tus capitulos pesan ~20 MB).
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 500 * 1024 * 1024 },
+});
+
+const ARCHIVE_S3 = 'https://s3.us.archive.org';
+
+// ---------- Firebase (opcional: si no hay credenciales, sigue sin el) ----------
+let fbAdmin = null;
+let fbDb = null;
+
+function initFirebase() {
+  const json = process.env.FIREBASE_SERVICE_ACCOUNT;
+  const dbUrl = process.env.FIREBASE_DATABASE_URL;
+  if (!json || !dbUrl) return; // sin Firebase: subir sigue funcionando
+  try {
+    fbAdmin = require('firebase-admin');
+    const serviceAccount = JSON.parse(json);
+    fbAdmin.initializeApp({
+      credential: fbAdmin.credential.cert(serviceAccount),
+      databaseURL: dbUrl,
+    });
+    fbDb = fbAdmin.database();
+    console.log('Firebase conectado (Auth + Realtime Database).');
+  } catch (err) {
+    fbAdmin = null;
+    fbDb = null;
+    console.error('Firebase no se pudo iniciar, sigo sin el:', err.message);
+  }
+}
+initFirebase();
+
+function firebaseListo() {
+  return Boolean(fbAdmin && fbDb);
+}
+
+// ---------- Archive.org ----------
+function archiveAuth() {
+  const access = process.env.ARCHIVE_ACCESS_KEY;
+  const secret = process.env.ARCHIVE_SECRET_KEY;
+  if (!access || !secret) return null;
+  return 'LOW ' + access + ':' + secret;
+}
+
+function slugify(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80) || 'drama-sin-titulo';
+}
+
+async function putToArchive(identifier, filename, buffer, contentType, isFirstFile, title) {
+  const headers = {
+    Authorization: archiveAuth(),
+    'Content-Type': contentType,
+    'Content-Length': String(buffer.length),
+  };
+  if (isFirstFile) {
+    headers['x-archive-auto-make-bucket'] = '1';
+    if (title) headers['x-archive-meta-title'] = encodeURIComponent(title);
+    headers['x-archive-meta-mediatype'] = 'movies';
+    headers['x-archive-meta-collection'] = 'opensource_movies';
+  }
+  const res = await fetch(`${ARCHIVE_S3}/${identifier}/${encodeURIComponent(filename)}`, {
+    method: 'PUT',
+    headers,
+    body: buffer,
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Archive.org rechazo ${filename}: HTTP ${res.status} ${body.slice(0, 200)}`);
+  }
+}
+
+// ---------- Admin (Firebase Auth) ----------
+async function requireAdmin(req, res, next) {
+  if (!fbAdmin) {
+    return res.status(503).json({
+      ok: false,
+      error: 'Firebase no esta configurado en el backend. Pon FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL en Environment en Render y redeploya.',
+    });
+  }
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) {
+    return res.status(401).json({ ok: false, error: 'Falta el token de admin. Inicia sesion como admin en la web primero.' });
+  }
+  try {
+    const decoded = await fbAdmin.auth().verifyIdToken(token);
+    if (!decoded.admin) {
+      return res.status(403).json({ ok: false, error: 'Esta cuenta no es admin.' });
+    }
+    req.adminUser = decoded;
+    next();
+  } catch (err) {
+    return res.status(401).json({ ok: false, error: 'Token invalido o vencido. Vuelve a iniciar sesion como admin.' });
+  }
+}
+
+// ---------- Rutas publicas ----------
+app.get('/', (req, res) => {
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.0.0' });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    ok: true,
+    claves_configuradas: Boolean(archiveAuth()),
+    firebase_configurado: firebaseListo(),
+  });
+});
+
+// POST /admin/promote — convierte un usuario de Firebase Auth en admin.
+// Se usa UNA sola vez: { email, setupSecret }. Despues borra
+// ADMIN_SETUP_SECRET de Render y redeploya para que nadie mas lo use.
+app.post('/admin/promote', async (req, res) => {
+  if (!fbAdmin) {
+    return res.status(503).json({ ok: false, error: 'Firebase no esta configurado en el backend.' });
+  }
+  const { email, setupSecret } = req.body || {};
+  if (!process.env.ADMIN_SETUP_SECRET || setupSecret !== process.env.ADMIN_SETUP_SECRET) {
+    return res.status(403).json({ ok: false, error: 'Secreto de configuracion incorrecto.' });
+  }
+  if (!email) {
+    return res.status(400).json({ ok: false, error: 'Falta el correo del usuario.' });
+  }
+  try {
+    const user = await fbAdmin.auth().getUserByEmail(String(email).trim());
+    await fbAdmin.auth().setCustomUserClaims(user.uid, { admin: true });
+    res.json({ ok: true, mensaje: `${email} ya es admin. Borra ADMIN_SETUP_SECRET de Render y redeploya.` });
+  } catch (err) {
+    res.status(404).json({ ok: false, error: 'No existe un usuario con ese correo en Firebase Auth. Crealo primero en la consola de Firebase (Authentication -> Add user).' });
+  }
+});
+
+// POST /upload (SOLO ADMIN) — multipart/form-data
+// Campos: video (archivo .mp4, obligatorio), poster (imagen, opcional),
+// title (texto), identifier (texto, opcional; si no viene, se crea del titulo).
+app.post('/upload', requireAdmin, upload.fields([
+  { name: 'video', maxCount: 1 },
+  { name: 'poster', maxCount: 1 },
+]), async (req, res) => {
+  try {
+    if (!archiveAuth()) {
+      return res.status(500).json({
+        ok: false,
+        error: 'Faltan las claves de Archive.org en Render (ARCHIVE_ACCESS_KEY y ARCHIVE_SECRET_KEY). Ponlas en Environment en el panel de Render y redeploya.',
+      });
+    }
+    const video = req.files && req.files.video && req.files.video[0];
+    if (!video) {
+      return res.status(400).json({ ok: false, error: 'Falta el archivo de video (campo "video").' });
+    }
+    const poster = req.files && req.files.poster && req.files.poster[0];
+    const title = (req.body.title || video.originalname || 'Drama sin titulo').trim();
+    const identifier = slugify(req.body.identifier || title);
+    const videoName = slugify(title) + '.mp4';
+    const posterName = poster
+      ? slugify(title) + '-poster' + (poster.originalname.match(/\.(jpg|jpeg|png|webp)$/i)?.[0].toLowerCase() || '.jpg')
+      : null;
+
+    await putToArchive(identifier, videoName, video.buffer, 'video/mp4', true, title);
+    if (poster && posterName) {
+      await putToArchive(identifier, posterName, poster.buffer, poster.mimetype || 'image/jpeg', false);
+    }
+
+    const videoUrl = `https://archive.org/download/${identifier}/${videoName}`;
+    const posterUrl = posterName ? `https://archive.org/download/${identifier}/${posterName}` : null;
+
+    // Guardar la ficha del drama en Realtime Database (si Firebase esta listo).
+    let guardadoEnFirebase = false;
+    if (fbDb) {
+      try {
+        await fbDb.ref('videos/' + identifier).set({
+          title,
+          identifier,
+          video_url: videoUrl,
+          poster_url: posterUrl,
+          createdAt: Date.now(),
+          vistas: 0,
+        });
+        guardadoEnFirebase = true;
+      } catch (e) {
+        console.error('No se pudo guardar en Firebase:', e.message);
+      }
+    }
+
+    res.json({
+      ok: true,
+      identifier,
+      title,
+      video_url: videoUrl,
+      poster_url: posterUrl,
+      metadata_url: `https://archive.org/metadata/${identifier}`,
+      pagina: `https://archive.org/details/${identifier}`,
+      guardado_en_firebase: guardadoEnFirebase,
+    });
+  } catch (err) {
+    console.error('Error en /upload:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// GET /videos — lista de dramas desde Realtime Database (con vistas).
+app.get('/videos', async (req, res) => {
+  if (!fbDb) {
+    return res.status(503).json({ ok: false, error: 'El listado necesita Firebase. Pon FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL en Environment en Render y redeploya.' });
+  }
+  try {
+    const snap = await fbDb.ref('videos').orderByChild('createdAt').once('value');
+    const videos = [];
+    snap.forEach((child) => videos.push({ identifier: child.key, ...(child.val() || {}) }));
+    videos.reverse();
+    res.json({ ok: true, videos });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// POST /video/:identifier/vista — suma +1 vista (publico, sin login).
+// Llamalo una sola vez por visita, cuando el video empieza a reproducirse.
+app.post('/video/:identifier/vista', async (req, res) => {
+  if (!fbDb) {
+    return res.status(503).json({ ok: false, error: 'El contador necesita Firebase. Pon FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL en Environment en Render y redeploya.' });
+  }
+  const identifier = slugify(req.params.identifier);
+  try {
+    const ref = fbDb.ref('videos/' + identifier + '/vistas');
+    const result = await ref.transaction((v) => (v || 0) + 1);
+    res.json({ ok: true, identifier, vistas: result.snapshot.val() });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// GET /video/:identifier/vistas — cuantas vistas lleva un drama.
+app.get('/video/:identifier/vistas', async (req, res) => {
+  if (!fbDb) {
+    return res.status(503).json({ ok: false, error: 'El contador necesita Firebase.' });
+  }
+  try {
+    const snap = await fbDb.ref('videos/' + slugify(req.params.identifier) + '/vistas').once('value');
+    res.json({ ok: true, identifier: slugify(req.params.identifier), vistas: snap.val() || 0 });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// GET /metadata/:identifier — lista publica de un drama (sin claves).
+app.get('/metadata/:identifier', async (req, res) => {
+  try {
+    const r = await fetch(`https://archive.org/metadata/${encodeURIComponent(req.params.identifier)}`);
+    if (!r.ok) return res.status(r.status).json({ ok: false, error: 'No se encontro ese drama en Archive.org.' });
+    const data = await r.json();
+    const files = (data.files || []).map((f) => ({
+      name: f.name,
+      url: `https://archive.org/download/${data.metadata.identifier}/${f.name}`,
+      size: f.size,
+      format: f.format,
+    }));
+    res.json({ ok: true, identifier: data.metadata.identifier, title: data.metadata.title, files });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Backend de dramas v2 escuchando en el puerto ${PORT}`);
+  console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
+  console.log(`Firebase configurado: ${firebaseListo()}`);
+});

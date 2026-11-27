@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: drama-upload-backend
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Las claves de Archive.org se ponen en el panel de Render
+      # (Environment -> Add Environment Variable). NUNCA van aqui.
+      - key: ARCHIVE_ACCESS_KEY
+        sync: false
+      - key: ARCHIVE_SECRET_KEY
+        sync: false
+      # Firebase: la cuenta de servicio es el JSON completo que se descarga
+      # en la consola de Firebase (Project settings -> Service accounts).
+      # Se pega como UNA variable de entorno (todo el JSON en una linea).
+      # NUNCA va en el codigo ni en el chat.
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
+      - key: FIREBASE_DATABASE_URL
+        sync: false
+      # Secreto de un solo uso para convertir tu cuenta en admin
+      # (POST /admin/promote). Borralo de Render despues de usarlo.
+      - key: ADMIN_SETUP_SECRET
+        sync: false
