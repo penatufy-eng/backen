@@ -35,13 +35,27 @@ const ARCHIVE_S3 = 'https://s3.us.archive.org';
 let fbAdmin = null;
 let fbDb = null;
 
+function parseServiceAccount(raw) {
+  const t = String(raw).trim();
+  try {
+    return JSON.parse(t);
+  } catch (e1) {
+    // Tolerar pegados que pierden la llave de apertura/cierre
+    // (pasa al copiar desde el telefono: el valor empieza en "type").
+    let fixed = t;
+    if (!fixed.startsWith('{')) fixed = '{' + fixed;
+    if (!fixed.endsWith('}')) fixed = fixed + '}';
+    return JSON.parse(fixed); // si esto falla, se usa el error original
+  }
+}
+
 function initFirebase() {
   const json = process.env.FIREBASE_SERVICE_ACCOUNT;
   const dbUrl = process.env.FIREBASE_DATABASE_URL;
   if (!json || !dbUrl) return; // sin Firebase: subir sigue funcionando
   try {
     fbAdmin = require('firebase-admin');
-    const serviceAccount = JSON.parse(json);
+    const serviceAccount = parseServiceAccount(json);
     fbAdmin.initializeApp({
       credential: fbAdmin.credential.cert(serviceAccount),
       databaseURL: dbUrl,
@@ -127,7 +141,7 @@ async function requireAdmin(req, res, next) {
 
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.0.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.1.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -297,3 +311,11 @@ app.listen(PORT, () => {
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
+
+
+
+
+ 
+
+
+         
