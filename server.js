@@ -141,7 +141,7 @@ async function requireAdmin(req, res, next) {
 
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.1.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.2.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -288,6 +288,52 @@ app.get('/video/:identifier/vistas', async (req, res) => {
   }
 });
 
+// DELETE /video/:identifier (SOLO ADMIN) — elimina un drama no deseado.
+// Quita la ficha de Realtime Database (ya no aparece en la web) y borra
+// el video y el poster de Archive.org con la API S3 (DELETE por archivo).
+app.delete('/video/:identifier', requireAdmin, async (req, res) => {
+  const identifier = slugify(req.params.identifier);
+  try {
+    let ficha = null;
+    if (fbDb) {
+      const snap = await fbDb.ref('videos/' + identifier).once('value');
+      ficha = snap.val();
+      await fbDb.ref('videos/' + identifier).remove();
+    }
+    // Nombres de archivo desde las URLs guardadas en la ficha.
+    const archivos = [];
+    if (ficha) {
+      [ficha.video_url, ficha.poster_url].forEach((u) => {
+        if (!u) return;
+        try {
+          const nombre = decodeURIComponent(String(u).split('/').pop());
+          if (nombre) archivos.push(nombre);
+        } catch (_) {}
+      });
+    }
+    const borrados = [];
+    const noBorrados = [];
+    if (archiveAuth()) {
+      for (const nombre of archivos) {
+        try {
+          const r = await fetch(`${ARCHIVE_S3}/${identifier}/${encodeURIComponent(nombre)}`, {
+            method: 'DELETE',
+            headers: { Authorization: archiveAuth() },
+          });
+          if (r.ok || r.status === 404) borrados.push(nombre);
+          else noBorrados.push(nombre + ' (HTTP ' + r.status + ')');
+        } catch (e) {
+          noBorrados.push(nombre + ' (' + e.message + ')');
+        }
+      }
+    }
+    res.json({ ok: true, identifier, eliminado_de_la_web: true, archivos_borrados: borrados, archivos_no_borrados: noBorrados });
+  } catch (err) {
+    console.error('Error en DELETE /video:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 // GET /metadata/:identifier — lista publica de un drama (sin claves).
 app.get('/metadata/:identifier', async (req, res) => {
   try {
@@ -307,15 +353,7 @@ app.get('/metadata/:identifier', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend de dramas v2 escuchando en el puerto ${PORT}`);
+  console.log(`Backend de dramas v2.2 escuchando en el puerto ${PORT}`);
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
-
-
-
-
- 
-
-
-         
