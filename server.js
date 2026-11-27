@@ -141,7 +141,7 @@ async function requireAdmin(req, res, next) {
 
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.3.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.4.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -250,21 +250,45 @@ app.post('/upload', requireAdmin, upload.fields([
     const posterUrl = posterName ? `https://archive.org/download/${identifier}/${posterName}` : null;
 
     // Guardar la ficha del drama en Realtime Database (si Firebase esta listo).
+    // Se reintenta 3 veces: si el registro falla, NO se devuelve exito
+    // (antes devolvia ok:true con guardado_en_firebase:false y la web
+    // mostraba "Drama subido" aunque el drama nunca aparecia en la lista).
     let guardadoEnFirebase = false;
+    let errorGuardado = null;
     if (fbDb) {
-      try {
-        await fbDb.ref('videos/' + identifier).set({
-          title,
-          identifier,
-          video_url: videoUrl,
-          poster_url: posterUrl,
-          createdAt: Date.now(),
-          vistas: 0,
-        });
-        guardadoEnFirebase = true;
-      } catch (e) {
-        console.error('No se pudo guardar en Firebase:', e.message);
+      for (let intento = 1; intento <= 3 && !guardadoEnFirebase; intento++) {
+        try {
+          await fbDb.ref('videos/' + identifier).set({
+            title,
+            identifier,
+            video_url: videoUrl,
+            poster_url: posterUrl,
+            createdAt: Date.now(),
+            vistas: 0,
+          });
+          guardadoEnFirebase = true;
+        } catch (e) {
+          errorGuardado = e.message;
+          console.error(`No se pudo guardar en Firebase (intento ${intento}/3):`, e.message);
+          if (intento < 3) await new Promise((r) => setTimeout(r, 1000));
+        }
       }
+    } else {
+      errorGuardado = 'Firebase no esta configurado en el backend.';
+    }
+    if (!guardadoEnFirebase) {
+      // El video SI quedo en Archive.org, pero no se registro en la lista:
+      // se devuelve error para que la web no muestre un falso exito, y se
+      // incluyen los datos para registrarlo despues con /admin/registrar.
+      return res.status(500).json({
+        ok: false,
+        error: 'El video subio a Archive.org pero no se pudo registrar en la lista. Vuelve a intentarlo con el mismo identificador, o registralo desde el panel con "Registrar video ya subido". Detalle: ' + errorGuardado,
+        identifier,
+        title,
+        video_url: videoUrl,
+        poster_url: posterUrl,
+        guardado_en_firebase: false,
+      });
     }
 
     res.json({
@@ -279,6 +303,55 @@ app.post('/upload', requireAdmin, upload.fields([
     });
   } catch (err) {
     console.error('Error en /upload:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// POST /admin/registrar — registra en la lista un video que YA subio a
+// Archive.org pero no quedo guardado en la lista (por ejemplo, porque el
+// registro fallo una vez). No vuelve a subir el archivo: lee los archivos
+// del item en Archive.org, toma el MP4 y el poster, y guarda la ficha.
+// Solo admin. Body JSON: { identifier, title }.
+app.post('/admin/registrar', requireAdmin, async (req, res) => {
+  try {
+    const identifier = slugify(req.body.identifier || '');
+    const title = (req.body.title || identifier).trim();
+    if (!identifier) {
+      return res.status(400).json({ ok: false, error: 'Falta el identificador del video en Archive.org.' });
+    }
+    const metaRes = await fetch(`https://archive.org/metadata/${identifier}`);
+    if (!metaRes.ok) {
+      return res.status(404).json({ ok: false, error: `No existe el item "${identifier}" en Archive.org. Revisa el identificador.` });
+    }
+    const meta = await metaRes.json();
+    const files = (meta.files || []).filter((f) => f && f.name && !f.name.startsWith('__ia_') && !f.name.endsWith('_files.xml') && !f.name.endsWith('_meta.sqlite') && !f.name.endsWith('_meta.xml'));
+    const mp4 = files.find((f) => /\.mp4$/i.test(f.name));
+    if (!mp4) {
+      return res.status(404).json({ ok: false, error: `El item "${identifier}" no tiene ningun archivo MP4.` });
+    }
+    const poster = files
+      .filter((f) => /\.(jpg|jpeg|png|webp)$/i.test(f.name))
+      .sort((a, b) => (b.size || 0) - (a.size || 0))[0] || null;
+    const videoUrl = `https://archive.org/download/${identifier}/${encodeURIComponent(mp4.name)}`;
+    const posterUrl = poster ? `https://archive.org/download/${identifier}/${encodeURIComponent(poster.name)}` : null;
+    let vistas = 0;
+    if (fbDb) {
+      const snap = await fbDb.ref('videos/' + identifier + '/vistas').once('value');
+      if (typeof snap.val() === 'number') vistas = snap.val();
+      await fbDb.ref('videos/' + identifier).set({
+        title,
+        identifier,
+        video_url: videoUrl,
+        poster_url: posterUrl,
+        createdAt: Date.now(),
+        vistas,
+      });
+    } else {
+      return res.status(503).json({ ok: false, error: 'Firebase no esta configurado en el backend.' });
+    }
+    res.json({ ok: true, identifier, title, video_url: videoUrl, poster_url: posterUrl, vistas });
+  } catch (err) {
+    console.error('Error en /admin/registrar:', err.message);
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -393,7 +466,7 @@ app.get('/metadata/:identifier', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend de dramas v2.3 escuchando en el puerto ${PORT}`);
+  console.log(`Backend de dramas v2.4 escuchando en el puerto ${PORT}`);
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
