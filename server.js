@@ -141,7 +141,7 @@ async function requireAdmin(req, res, next) {
 
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.4.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.5.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -267,6 +267,9 @@ app.post('/upload', requireAdmin, upload.fields([
             vistas: 0,
           });
           guardadoEnFirebase = true;
+          // Si este identificador estaba bloqueado por un borrado anterior,
+          // al volver a publicarlo se quita el bloqueo.
+          await fbDb.ref('eliminados/' + identifier).remove();
         } catch (e) {
           errorGuardado = e.message;
           console.error(`No se pudo guardar en Firebase (intento ${intento}/3):`, e.message);
@@ -346,6 +349,8 @@ app.post('/admin/registrar', requireAdmin, async (req, res) => {
         createdAt: Date.now(),
         vistas,
       });
+      // Si se vuelve a registrar, se quita el bloqueo de un borrado anterior.
+      await fbDb.ref('eliminados/' + identifier).remove();
     } else {
       return res.status(503).json({ ok: false, error: 'Firebase no esta configurado en el backend.' });
     }
@@ -362,11 +367,19 @@ app.get('/videos', async (req, res) => {
     return res.status(503).json({ ok: false, error: 'El listado necesita Firebase. Pon FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL en Environment en Render y redeploya.' });
   }
   try {
-    const snap = await fbDb.ref('videos').orderByChild('createdAt').once('value');
+    // Se lee el nodo completo y se ordena en JS: orderByChild('createdAt')
+    // ESCONDIA los registros sin createdAt (por ejemplo, los creados por
+    // el contador de vistas), asi que algunos dramas nunca aparecian.
+    const snap = await fbDb.ref('videos').once('value');
     const videos = [];
     snap.forEach((child) => videos.push({ identifier: child.key, ...(child.val() || {}) }));
-    videos.reverse();
-    res.json({ ok: true, videos });
+    videos.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    // Lista de eliminados: la web la usa para filtrar tambien lo que
+    // viene de Archive.org, para que un drama borrado no resucite.
+    const eliminados = [];
+    const elimSnap = await fbDb.ref('eliminados').once('value');
+    elimSnap.forEach((child) => eliminados.push(child.key));
+    res.json({ ok: true, videos, eliminados });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -380,6 +393,11 @@ app.post('/video/:identifier/vista', async (req, res) => {
   }
   const identifier = slugify(req.params.identifier);
   try {
+    // Un drama eliminado no vuelve a contar vistas ni a resucitar su ficha.
+    const bloqueado = await fbDb.ref('eliminados/' + identifier).once('value');
+    if (bloqueado.exists()) {
+      return res.status(404).json({ ok: false, error: 'Este drama fue eliminado.' });
+    }
     const ref = fbDb.ref('videos/' + identifier + '/vistas');
     const result = await ref.transaction((v) => (v || 0) + 1);
     res.json({ ok: true, identifier, vistas: result.snapshot.val() });
@@ -412,18 +430,35 @@ app.delete('/video/:identifier', requireAdmin, async (req, res) => {
       const snap = await fbDb.ref('videos/' + identifier).once('value');
       ficha = snap.val();
       await fbDb.ref('videos/' + identifier).remove();
+      // BLOQUEO PERMANENTE: el drama queda apuntado como eliminado, asi que
+      // ni la lista de Archive.org de la web ni un conteo de vistas pueden
+      // volver a mostrarlo. Solo se quita si se vuelve a publicar.
+      await fbDb.ref('eliminados/' + identifier).set({ deletedAt: Date.now(), title: (ficha && ficha.title) || identifier });
     }
-    // Nombres de archivo desde las URLs guardadas en la ficha.
-    const archivos = [];
+    // Nombres de archivo: desde la ficha Y desde Archive.org directamente
+    // (por si la ficha ya no existe). Se incluyen los derivados (.ia.mp4,
+    // miniaturas) para que la web no pueda resucitar el video con ellos.
+    const archivos = new Set();
     if (ficha) {
       [ficha.video_url, ficha.poster_url].forEach((u) => {
         if (!u) return;
         try {
           const nombre = decodeURIComponent(String(u).split('/').pop());
-          if (nombre) archivos.push(nombre);
+          if (nombre) archivos.add(nombre);
         } catch (_) {}
       });
     }
+    try {
+      const metaRes = await fetch(`https://archive.org/metadata/${identifier}`);
+      if (metaRes.ok) {
+        const meta = await metaRes.json();
+        (meta.files || []).forEach((f) => {
+          if (!f || !f.name) return;
+          if (f.name.startsWith('__ia_') || f.name.endsWith('_files.xml') || f.name.endsWith('_meta.xml') || f.name.endsWith('_meta.sqlite') || f.name.endsWith('_archive.torrent')) return;
+          archivos.add(f.name);
+        });
+      }
+    } catch (_) {}
     const borrados = [];
     const noBorrados = [];
     if (archiveAuth()) {
@@ -466,7 +501,7 @@ app.get('/metadata/:identifier', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend de dramas v2.4 escuchando en el puerto ${PORT}`);
+  console.log(`Backend de dramas v2.5 escuchando en el puerto ${PORT}`);
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
