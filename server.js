@@ -141,7 +141,7 @@ async function requireAdmin(req, res, next) {
 
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.2.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.3.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -150,6 +150,46 @@ app.get('/health', (req, res) => {
     claves_configuradas: Boolean(archiveAuth()),
     firebase_configurado: firebaseListo(),
   });
+});
+
+// POST /admin/reclamar — REGLA: el primer usuario que reclama el puesto
+// es el admin de la web, y despues nadie mas puede ser admin.
+// No usa secreto ni comando: el usuario entra con su correo y contrasena
+// (Firebase Auth) y reclama ser admin desde la web. La primera vez que
+// alguien lo hace, gana el puesto; los demas reciben un 403.
+// El puesto se reclama con una transaccion atomica en Realtime Database
+// (meta/adminUid), asi que ni dos personas a la vez pueden ganarlo.
+app.post('/admin/reclamar', async (req, res) => {
+  if (!fbAdmin || !fbDb) {
+    return res.status(503).json({ ok: false, error: 'Firebase no esta configurado en el backend.' });
+  }
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) {
+    return res.status(401).json({ ok: false, error: 'Falta el token. Inicia sesion primero.' });
+  }
+  try {
+    const decoded = await fbAdmin.auth().verifyIdToken(token);
+    const uid = decoded.uid;
+    if (decoded.admin) {
+      return res.json({ ok: true, admin: true, mensaje: 'Esta cuenta ya es admin.' });
+    }
+    const ref = fbDb.ref('meta/adminUid');
+    const result = await ref.transaction((actual) => (actual ? undefined : uid));
+    if (!result.committed) {
+      return res.status(403).json({ ok: false, error: 'Ya existe un admin. Nadie mas puede ser admin.' });
+    }
+    try {
+      await fbAdmin.auth().setCustomUserClaims(uid, { admin: true });
+    } catch (e) {
+      await ref.set(null); // liberar el puesto si fallo
+      throw e;
+    }
+    res.json({ ok: true, admin: true, mensaje: 'Eres el primer admin de la web. Nadie mas podra ser admin.' });
+  } catch (err) {
+    console.error('Error en /admin/reclamar:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // POST /admin/promote — convierte un usuario de Firebase Auth en admin.
@@ -353,7 +393,7 @@ app.get('/metadata/:identifier', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend de dramas v2.2 escuchando en el puerto ${PORT}`);
+  console.log(`Backend de dramas v2.3 escuchando en el puerto ${PORT}`);
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
