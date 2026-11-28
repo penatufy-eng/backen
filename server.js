@@ -1,5 +1,13 @@
-// Backend v2.6 de subidas para la web de dramas (Render, plan gratis).
+// Backend v2.7 de subidas para la web de dramas (Render, plan gratis).
 // - Recibe un video MP4 + su miniatura y los sube a Archive.org con la API S3.
+// - SUBIDA EN SEGUNDO PLANO (v2.7): el telefono sube el archivo al
+//   servidor y recibe respuesta ENSEGUIDA (202, "recibido"); el servidor
+//   sube el video a Archive.org en segundo plano y la web sondea el
+//   estado con GET /upload/estado/:identifier hasta que queda "listo".
+//   Asi la peticion no tiene que aguantar minutos abierta, que era lo
+//   que tumbaba las subidas con error de red aunque el servidor estaba
+//   despierto. Los archivos van a DISCO (no a memoria): un video grande
+//   en RAM podia matar la instancia gratis de 512 MB.
 // - Firebase Auth: el admin puede subir y eliminar; un publicador
 //   autorizado por el admin tambien puede subir, pero NO eliminar
 //   (token + permiso admin:true o publisher:true).
@@ -20,6 +28,9 @@
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -29,9 +40,15 @@ const PORT = process.env.PORT || 10000;
 app.use(cors({ origin: '*' }));
 app.use(express.json());
 
-// Archivos en memoria, maximo 500 MB por video (tus capitulos pesan ~20 MB).
+// Archivos a DISCO (carpeta temporal), maximo 500 MB por video.
+// Antes iban a memoria (memoryStorage): un video grande en RAM podia
+// matar la instancia gratis de Render (512 MB). Se borran cuando el
+// trabajo en segundo plano termina, suba bien o mal.
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, os.tmpdir()),
+    filename: (req, file, cb) => cb(null, 'drama-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + path.extname(file.originalname || '')),
+  }),
   limits: { fileSize: 500 * 1024 * 1024 },
 });
 
@@ -97,11 +114,13 @@ function slugify(text) {
     .slice(0, 80) || 'drama-sin-titulo';
 }
 
-async function putToArchive(identifier, filename, buffer, contentType, isFirstFile, title) {
+// Sube UN archivo a Archive.org LEYENDOLO DEL DISCO (stream), sin
+// cargarlo entero en memoria. Necesita duplex:'half' (fetch de Node).
+async function putFileToArchive(identifier, filename, filePath, fileSize, contentType, isFirstFile, title) {
   const headers = {
     Authorization: archiveAuth(),
     'Content-Type': contentType,
-    'Content-Length': String(buffer.length),
+    'Content-Length': String(fileSize),
   };
   if (isFirstFile) {
     headers['x-archive-auto-make-bucket'] = '1';
@@ -112,11 +131,93 @@ async function putToArchive(identifier, filename, buffer, contentType, isFirstFi
   const res = await fetch(`${ARCHIVE_S3}/${identifier}/${encodeURIComponent(filename)}`, {
     method: 'PUT',
     headers,
-    body: buffer,
+    body: fs.createReadStream(filePath),
+    duplex: 'half',
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(`Archive.org rechazo ${filename}: HTTP ${res.status} ${body.slice(0, 200)}`);
+  }
+}
+
+// ---------- Subida en segundo plano ----------
+// El telefono sube el archivo y recibe 202 enseguida; este trabajo
+// sube el video a Archive.org y guarda la ficha, y va apuntando el
+// estado en Realtime Database (nodo "subidas/{identifier}") para que
+// la web lo sondee con GET /upload/estado/:identifier.
+// Estados: recibido -> subiendo -> listo | error.
+async function procesarSubida(job) {
+  const { identifier, title, videoName, posterName, videoPath, videoSize, posterPath, posterSize, posterMime, videoUrl, posterUrl, subidoPor } = job;
+  const ponerEstado = async (parche) => {
+    if (!fbDb) return;
+    try { await fbDb.ref('subidas/' + identifier).update(parche); } catch (e) { console.error('No se pudo guardar el estado de la subida:', e.message); }
+  };
+  let videoEnArchive = false;
+  try {
+    await ponerEstado({ estado: 'subiendo', video_url: videoUrl, poster_url: posterUrl });
+    await putFileToArchive(identifier, videoName, videoPath, videoSize, 'video/mp4', true, title);
+    videoEnArchive = true;
+    if (posterPath && posterName) {
+      await putFileToArchive(identifier, posterName, posterPath, posterSize, posterMime || 'image/jpeg', false);
+    }
+
+    // Guardar la ficha del drama en Realtime Database (si Firebase esta listo).
+    // Se reintenta 3 veces: si el registro falla, el estado queda en
+    // "error" CON las URLs, para que la web lo registre sola con
+    // /admin/registrar (o avise con el identificador).
+    let guardadoEnFirebase = false;
+    let errorGuardado = null;
+    if (fbDb) {
+      for (let intento = 1; intento <= 3 && !guardadoEnFirebase; intento++) {
+        try {
+          await fbDb.ref('videos/' + identifier).set({
+            title,
+            identifier,
+            video_url: videoUrl,
+            poster_url: posterUrl,
+            createdAt: Date.now(),
+            vistas: 0,
+            subidoPor: subidoPor || null,
+          });
+          guardadoEnFirebase = true;
+          // Si este identificador estaba bloqueado por un borrado anterior,
+          // al volver a publicarlo se quita el bloqueo.
+          await fbDb.ref('eliminados/' + identifier).remove();
+        } catch (e) {
+          errorGuardado = e.message;
+          console.error(`No se pudo guardar en Firebase (intento ${intento}/3):`, e.message);
+          if (intento < 3) await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    } else {
+      errorGuardado = 'Firebase no esta configurado en el backend.';
+    }
+    if (!guardadoEnFirebase) {
+      await ponerEstado({
+        estado: 'error',
+        video_url: videoUrl,
+        poster_url: posterUrl,
+        error: 'El video subio a Archive.org pero no se pudo registrar en la lista. Vuelve a intentarlo con el mismo identificador, o registralo desde el panel con "Registrar video ya subido". Detalle: ' + errorGuardado,
+      });
+      return;
+    }
+    await ponerEstado({ estado: 'listo', video_url: videoUrl, poster_url: posterUrl });
+  } catch (err) {
+    console.error('Error en subida en segundo plano:', err.message);
+    await ponerEstado({
+      estado: 'error',
+      // Solo se incluyen las URLs si el video SI llego a Archive.org,
+      // para que la web pueda registrarlo; si fallo antes, no.
+      video_url: videoEnArchive ? videoUrl : null,
+      poster_url: videoEnArchive ? posterUrl : null,
+      error: err.message,
+    });
+  } finally {
+    // Borrar los temporales del disco, suba bien o mal.
+    for (const p of [videoPath, posterPath]) {
+      if (!p) continue;
+      try { await fs.promises.unlink(p); } catch (_) {}
+    }
   }
 }
 
@@ -176,7 +277,7 @@ async function requirePublicador(req, res, next) {
 
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.6.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.7.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -294,95 +395,134 @@ app.post('/admin/revocar', requireAdmin, async (req, res) => {
 // POST /upload (ADMIN O PUBLICADOR) — multipart/form-data
 // Campos: video (archivo .mp4, obligatorio), poster (imagen, opcional),
 // title (texto), identifier (texto, opcional; si no viene, se crea del titulo).
+// Responde 202 ENSEGUIDA, en cuanto el archivo llega al servidor:
+// { ok:true, estado:'recibido', identifier, title }. La subida a
+// Archive.org y el registro en la lista pasan en segundo plano
+// (procesarSubida) y la web sondea GET /upload/estado/:identifier
+// hasta que queda "listo" o "error". Asi la peticion no tiene que
+// aguantar minutos abierta: eso era lo que tumbaba las subidas con
+// error de red aunque el servidor estaba despierto.
 app.post('/upload', requirePublicador, upload.fields([
   { name: 'video', maxCount: 1 },
   { name: 'poster', maxCount: 1 },
 ]), async (req, res) => {
+  const video = req.files && req.files.video && req.files.video[0];
+  const poster = req.files && req.files.poster && req.files.poster[0];
+  const borrarTmp = () => {
+    for (const f of [video, poster]) {
+      if (!f || !f.path) continue;
+      try { fs.unlinkSync(f.path); } catch (_) {}
+    }
+  };
   try {
     if (!archiveAuth()) {
+      borrarTmp();
       return res.status(500).json({
         ok: false,
         error: 'Faltan las claves de Archive.org en Render (ARCHIVE_ACCESS_KEY y ARCHIVE_SECRET_KEY). Ponlas en Environment en el panel de Render y redeploya.',
       });
     }
-    const video = req.files && req.files.video && req.files.video[0];
     if (!video) {
+      borrarTmp();
       return res.status(400).json({ ok: false, error: 'Falta el archivo de video (campo "video").' });
     }
-    const poster = req.files && req.files.poster && req.files.poster[0];
     const title = (req.body.title || video.originalname || 'Drama sin titulo').trim();
     const identifier = slugify(req.body.identifier || title);
+    // Archive.org pide identificadores de minimo 5 caracteres
+    // (su regex es ^[a-zA-Z0-9][a-zA-Z0-9_.-]{4,100}$): uno mas corto
+    // devuelve HTTP 400 InvalidBucketName. Se avisa en espanol claro
+    // ANTES de subir nada, para no devolver el XML crudo de Archive.org.
+    if (identifier.length < 5) {
+      borrarTmp();
+      return res.status(400).json({
+        ok: false,
+        error: `El identificador "${identifier}" es muy corto: Archive.org pide mínimo 5 caracteres. Déjalo vacío para que se genere solo del título, o escribe uno más largo (por ejemplo, "${identifier}-2026").`,
+      });
+    }
+    // Si el identificador ya existe y esta desconectado (dark),
+    // Archive.org lo rechaza con 403. Se avisa antes de subir.
+    try {
+      const existeRes = await fetch(`https://archive.org/metadata/${identifier}`);
+      if (existeRes.ok) {
+        const metaExiste = await existeRes.json();
+        if (metaExiste && metaExiste.is_dark) {
+          borrarTmp();
+          return res.status(400).json({
+            ok: false,
+            error: `El identificador "${identifier}" ya existe en Archive.org y está desconectado. Usa otro identificador único (por ejemplo, "${identifier}-tufy-2026").`,
+          });
+        }
+      }
+    } catch (_) {
+      // Si no se pudo comprobar, se sigue: Archive.org decidira.
+    }
     const videoName = slugify(title) + '.mp4';
     const posterName = poster
       ? slugify(title) + '-poster' + (poster.originalname.match(/\.(jpg|jpeg|png|webp)$/i)?.[0].toLowerCase() || '.jpg')
       : null;
-
-    await putToArchive(identifier, videoName, video.buffer, 'video/mp4', true, title);
-    if (poster && posterName) {
-      await putToArchive(identifier, posterName, poster.buffer, poster.mimetype || 'image/jpeg', false);
-    }
-
     const videoUrl = `https://archive.org/download/${identifier}/${videoName}`;
     const posterUrl = posterName ? `https://archive.org/download/${identifier}/${posterName}` : null;
+    const subidoPor = (req.authUser && req.authUser.email) || null;
 
-    // Guardar la ficha del drama en Realtime Database (si Firebase esta listo).
-    // Se reintenta 3 veces: si el registro falla, NO se devuelve exito
-    // (antes devolvia ok:true con guardado_en_firebase:false y la web
-    // mostraba "Drama subido" aunque el drama nunca aparecia en la lista).
-    let guardadoEnFirebase = false;
-    let errorGuardado = null;
+    // Apuntar el trabajo como "recibido" (si hay Firebase) y responder YA.
     if (fbDb) {
-      for (let intento = 1; intento <= 3 && !guardadoEnFirebase; intento++) {
-        try {
-          await fbDb.ref('videos/' + identifier).set({
-            title,
-            identifier,
-            video_url: videoUrl,
-            poster_url: posterUrl,
-            createdAt: Date.now(),
-            vistas: 0,
-            subidoPor: (req.authUser && req.authUser.email) || null,
-          });
-          guardadoEnFirebase = true;
-          // Si este identificador estaba bloqueado por un borrado anterior,
-          // al volver a publicarlo se quita el bloqueo.
-          await fbDb.ref('eliminados/' + identifier).remove();
-        } catch (e) {
-          errorGuardado = e.message;
-          console.error(`No se pudo guardar en Firebase (intento ${intento}/3):`, e.message);
-          if (intento < 3) await new Promise((r) => setTimeout(r, 1000));
-        }
-      }
-    } else {
-      errorGuardado = 'Firebase no esta configurado en el backend.';
+      try {
+        await fbDb.ref('subidas/' + identifier).set({
+          identifier,
+          title,
+          estado: 'recibido',
+          video_url: null,
+          poster_url: null,
+          subidoPor,
+          createdAt: Date.now(),
+        });
+      } catch (e) { console.error('No se pudo apuntar la subida:', e.message); }
     }
-    if (!guardadoEnFirebase) {
-      // El video SI quedo en Archive.org, pero no se registro en la lista:
-      // se devuelve error para que la web no muestre un falso exito, y se
-      // incluyen los datos para registrarlo despues con /admin/registrar.
-      return res.status(500).json({
-        ok: false,
-        error: 'El video subio a Archive.org pero no se pudo registrar en la lista. Vuelve a intentarlo con el mismo identificador, o registralo desde el panel con "Registrar video ya subido". Detalle: ' + errorGuardado,
-        identifier,
-        title,
-        video_url: videoUrl,
-        poster_url: posterUrl,
-        guardado_en_firebase: false,
-      });
-    }
-
-    res.json({
+    res.status(202).json({
       ok: true,
+      estado: 'recibido',
       identifier,
       title,
-      video_url: videoUrl,
-      poster_url: posterUrl,
-      metadata_url: `https://archive.org/metadata/${identifier}`,
-      pagina: `https://archive.org/details/${identifier}`,
-      guardado_en_firebase: guardadoEnFirebase,
+      mensaje: 'Video recibido. Subiendo a Archive.org en segundo plano; no cierres la página hasta que diga que quedó listo.',
     });
+    // Trabajo en segundo plano (sin await: la respuesta ya salio).
+    procesarSubida({
+      identifier,
+      title,
+      videoName,
+      posterName,
+      videoPath: video.path,
+      videoSize: video.size,
+      posterPath: poster ? poster.path : null,
+      posterSize: poster ? poster.size : 0,
+      posterMime: poster ? poster.mimetype : null,
+      videoUrl,
+      posterUrl,
+      subidoPor,
+    }).catch((err) => console.error('Error en subida en segundo plano:', err.message));
   } catch (err) {
+    borrarTmp();
     console.error('Error en /upload:', err.message);
+    if (!res.headersSent) res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// GET /upload/estado/:identifier — estado de una subida en segundo plano.
+// Publico (solo trae estado, titulo y URLs): { ok, estado, identifier,
+// title, video_url, poster_url, error? }. Estados: recibido, subiendo,
+// listo, error. Si la subida es mas vieja de 10 minutos y sigue en
+// "recibido"/"subiendo", el servidor probablemente se reinicio a mitad
+// del trabajo: hay que subir de nuevo.
+app.get('/upload/estado/:identifier', async (req, res) => {
+  if (!fbDb) {
+    return res.status(503).json({ ok: false, error: 'El estado necesita Firebase. Pon FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL en Environment en Render y redeploya.' });
+  }
+  try {
+    const snap = await fbDb.ref('subidas/' + slugify(req.params.identifier)).once('value');
+    const v = snap.val();
+    if (!v) return res.status(404).json({ ok: false, error: 'No hay ninguna subida con ese identificador.' });
+    res.json({ ok: true, ...v });
+  } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -578,7 +718,7 @@ app.get('/metadata/:identifier', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend de dramas v2.6 escuchando en el puerto ${PORT}`);
+  console.log(`Backend de dramas v2.7 escuchando en el puerto ${PORT}`);
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
