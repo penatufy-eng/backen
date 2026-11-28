@@ -1,6 +1,12 @@
-// Backend v2 de subidas para la web de dramas (Render, plan gratis).
+// Backend v2.6 de subidas para la web de dramas (Render, plan gratis).
 // - Recibe un video MP4 + su miniatura y los sube a Archive.org con la API S3.
-// - Firebase Auth: solo un admin puede subir (token + permiso admin:true).
+// - Firebase Auth: el admin puede subir y eliminar; un publicador
+//   autorizado por el admin tambien puede subir, pero NO eliminar
+//   (token + permiso admin:true o publisher:true).
+// - El admin autoriza publicadores por correo (POST /admin/autorizar);
+//   el publicador primero crea su cuenta en la web, y el admin lo
+//   autoriza. Revocar con POST /admin/revocar.
+// - Cada drama subido guarda quien lo subio (subidoPor: correo).
 // - Firebase Realtime Database: contador de vistas por video + lista de dramas.
 // Las claves NUNCA van en este codigo: se leen de las variables de entorno
 // en el panel de Render (ARCHIVE_ACCESS_KEY, ARCHIVE_SECRET_KEY,
@@ -139,9 +145,38 @@ async function requireAdmin(req, res, next) {
   }
 }
 
+// ---------- Publicador (Firebase Auth) ----------
+// El publicador PUEDE SUBIR dramas, pero NO eliminar ni autorizar.
+// Lo autoriza el admin por correo (POST /admin/autorizar). El permiso
+// vive en el token como claim publisher:true; al autorizar o revocar,
+// el usuario tiene que entrar de nuevo para que su token lo traiga.
+async function requirePublicador(req, res, next) {
+  if (!fbAdmin) {
+    return res.status(503).json({
+      ok: false,
+      error: 'Firebase no esta configurado en el backend. Pon FIREBASE_SERVICE_ACCOUNT y FIREBASE_DATABASE_URL en Environment en Render y redeploya.',
+    });
+  }
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) {
+    return res.status(401).json({ ok: false, error: 'Falta el token. Inicia sesion en la web primero.' });
+  }
+  try {
+    const decoded = await fbAdmin.auth().verifyIdToken(token);
+    if (!decoded.admin && !decoded.publisher) {
+      return res.status(403).json({ ok: false, error: 'Esta cuenta no tiene permiso para subir. Pidele al admin que te autorice como publicador.' });
+    }
+    req.authUser = decoded;
+    next();
+  } catch (err) {
+    return res.status(401).json({ ok: false, error: 'Token invalido o vencido. Vuelve a iniciar sesion.' });
+  }
+}
+
 // ---------- Rutas publicas ----------
 app.get('/', (req, res) => {
-  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.5.0' });
+  res.json({ ok: true, servicio: 'drama-upload-backend', estado: 'vivo', version: '2.6.0' });
 });
 
 app.get('/health', (req, res) => {
@@ -215,10 +250,51 @@ app.post('/admin/promote', async (req, res) => {
   }
 });
 
-// POST /upload (SOLO ADMIN) — multipart/form-data
+// POST /admin/autorizar — SOLO ADMIN. Da permiso de PUBLICAR a un
+// usuario que ya creo su cuenta en la web: { email }.
+// El publicador puede subir dramas, pero NO eliminar ni autorizar.
+// Se guarda como claim publisher:true (se conservan sus permisos
+// anteriores). El usuario tiene que entrar de nuevo en la web para
+// que su token traiga el permiso.
+app.post('/admin/autorizar', requireAdmin, async (req, res) => {
+  const email = String((req.body || {}).email || '').trim();
+  if (!email) {
+    return res.status(400).json({ ok: false, error: 'Falta el correo del publicador.' });
+  }
+  try {
+    const user = await fbAdmin.auth().getUserByEmail(email);
+    const claims = Object.assign({}, user.customClaims || {});
+    claims.publisher = true;
+    await fbAdmin.auth().setCustomUserClaims(user.uid, claims);
+    res.json({ ok: true, email, mensaje: `${email} ya puede publicar dramas. Dile que cierre la pagina y entre de nuevo para que le aparezca el formulario de subida.` });
+  } catch (err) {
+    res.status(404).json({ ok: false, error: `No existe un usuario con el correo ${email}. Tiene que crear su cuenta primero en la web (boton Admin -> Crear tu cuenta).` });
+  }
+});
+
+// POST /admin/revocar — SOLO ADMIN. Quita el permiso de publicar:
+// { email }. El usuario deja de poder subir (sus videos ya
+// publicados siguen en la web).
+app.post('/admin/revocar', requireAdmin, async (req, res) => {
+  const email = String((req.body || {}).email || '').trim();
+  if (!email) {
+    return res.status(400).json({ ok: false, error: 'Falta el correo del publicador.' });
+  }
+  try {
+    const user = await fbAdmin.auth().getUserByEmail(email);
+    const claims = Object.assign({}, user.customClaims || {});
+    delete claims.publisher;
+    await fbAdmin.auth().setCustomUserClaims(user.uid, claims);
+    res.json({ ok: true, email, mensaje: `${email} ya no puede publicar dramas.` });
+  } catch (err) {
+    res.status(404).json({ ok: false, error: `No existe un usuario con el correo ${email}.` });
+  }
+});
+
+// POST /upload (ADMIN O PUBLICADOR) — multipart/form-data
 // Campos: video (archivo .mp4, obligatorio), poster (imagen, opcional),
 // title (texto), identifier (texto, opcional; si no viene, se crea del titulo).
-app.post('/upload', requireAdmin, upload.fields([
+app.post('/upload', requirePublicador, upload.fields([
   { name: 'video', maxCount: 1 },
   { name: 'poster', maxCount: 1 },
 ]), async (req, res) => {
@@ -265,6 +341,7 @@ app.post('/upload', requireAdmin, upload.fields([
             poster_url: posterUrl,
             createdAt: Date.now(),
             vistas: 0,
+            subidoPor: (req.authUser && req.authUser.email) || null,
           });
           guardadoEnFirebase = true;
           // Si este identificador estaba bloqueado por un borrado anterior,
@@ -501,7 +578,7 @@ app.get('/metadata/:identifier', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend de dramas v2.5 escuchando en el puerto ${PORT}`);
+  console.log(`Backend de dramas v2.6 escuchando en el puerto ${PORT}`);
   console.log(`Claves de Archive.org configuradas: ${Boolean(archiveAuth())}`);
   console.log(`Firebase configurado: ${firebaseListo()}`);
 });
